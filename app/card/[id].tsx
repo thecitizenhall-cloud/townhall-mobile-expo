@@ -15,6 +15,7 @@ import { cleanAreaQuery, osmSearchUrl, townLabel } from "../../lib/cardArea";
 import { SITE_URL } from "../../lib/config";
 import CommentKit, { KitComment, Stance } from "../../components/CommentKit";
 import StandingQuestions from "../../components/StandingQuestions";
+import ConnectedConcerns from "../../components/ConnectedConcerns";
 import { outcomeFor } from "../../lib/outcome";
 
 // Moved to lib/outcome.ts so the two feed components render the same vocabulary
@@ -510,6 +511,12 @@ export default function ConcernCardDetail() {
             onCreateSubIssue={createCardSubIssue}
           />
         </View>
+
+        {/* Connected concerns — resident-curated, placed directly above the
+            algorithmic "Related civic items" so the two read as what they are:
+            what a neighbor decided belongs together, then what the engine
+            matched. Same order as the web concern card. */}
+        {card ? <ConnectedConcerns card={card} user={user} verified={verified} /> : null}
 
         {/* Related civic items */}
         {relatedCards.length > 0 && (
