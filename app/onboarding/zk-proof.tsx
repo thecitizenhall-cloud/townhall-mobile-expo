@@ -8,6 +8,7 @@ import { supabase } from "../../lib/supabase";
 import { attestationStatement, recordAttestation } from "../../lib/attestation";
 import { useTheme, useStyles, type Palette } from "../../lib/themeContext";
 import { useWebTheme } from "../../lib/useWebTheme";
+import { armDeadline } from "../../lib/deadline";
 
 // The ZK proof is generated in a WebView using the same snarkjs + WASM artifacts
 // that the web app uses. This avoids shipping a React Native snarkjs port while
@@ -21,6 +22,10 @@ const SUPABASE_URL = process.env.EXPO_PUBLIC_SUPABASE_URL ?? "";
 const SITE_ORIGIN = SITE_URL.replace(/^(https?:\/\/[^/]+).*$/, "$1");
 // How long the prover page gets to post "ready" before we stop waiting.
 const READY_TIMEOUT_MS = 20000;
+// How long proving (location prompt, WASM proof, server verification) may run
+// before the screen gives up and offers a retry. Generous: the resident may sit
+// on the location permission prompt, and the proof is slow on an old phone.
+const PROVING_TIMEOUT_MS = 120000;
 
 // CQ-MOB-3: first-five-minutes auto-follow, mirrors web's
 // VerifyResidencyModal.jsx seedWatchers() — /api/seed-watchers keys
@@ -80,6 +85,17 @@ export default function OnboardingZKProof() {
     return () => clearTimeout(t);
   }, [webReady, attempt]);
 
+  // Proving had no deadline: once the button was pressed the ready deadline
+  // above was already cleared, so a prover that never reported back left the
+  // spinner up forever with no retry or exit on screen (#97). Expiry lands in
+  // the error block, and loadFailed marks the page not-ready so "Try again"
+  // remounts the WebView, which also drops a stalled or half-finished prover.
+  useEffect(() => {
+    if (status !== "proving") return;
+    return armDeadline(PROVING_TIMEOUT_MS, () =>
+      loadFailed("Proving is taking too long. Check your connection and try again."));
+  }, [status, attempt]);
+
   // Set params before page JS runs so they're available when the page posts "ready".
   // The page itself posts { type: "ready" } after its event listener is wired —
   // do NOT post "ready" here, because this script fires before page JS and the
@@ -118,7 +134,7 @@ export default function OnboardingZKProof() {
         const { data: { user } } = await supabase.auth.getUser();
         // Not a bare return. status is already "proving", so returning here
         // leaves the resident on a spinner that never stops: the idle and error
-        // blocks are both unmounted, there is no timeout, and their proof was
+        // blocks are both unmounted, the proving deadline above is the only exit if this is skipped, and their proof was
         // never submitted, so they gain no standing either. getUser() is a
         // network round trip that returns null on a transient failure or an
         // expired session -- a realistic state mid-onboarding. Throw into the
