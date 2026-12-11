@@ -8,7 +8,7 @@ import { supabase } from "../../lib/supabase";
 import { attestationStatement, recordAttestation } from "../../lib/attestation";
 import { useTheme, useStyles, type Palette } from "../../lib/themeContext";
 import { useWebTheme } from "../../lib/useWebTheme";
-import { armDeadline } from "../../lib/deadline";
+import { armDeadline, withDeadline } from "../../lib/deadline";
 import { createProvingGuard } from "../../lib/provingGuard";
 
 // The ZK proof is generated in a WebView using the same snarkjs + WASM artifacts
@@ -174,12 +174,14 @@ export default function OnboardingZKProof() {
       }
 
       if (msg.type === "proof_generated") {
-        guard.disarm(); // verification has its own deadline below
+        guard.disarm(); // the auth calls and the verify request below each have their own deadline
         setStatusMsg("Verifying proof on server…");
-        const { data: { user } } = await supabase.auth.getUser();
+        const { data: { user } } = await withDeadline(
+          supabase.auth.getUser(), VERIFY_TIMEOUT_MS, "Verification took too long. Try again.",
+        );
         // Not a bare return. status is already "proving", so returning here
         // leaves the resident on a spinner that never stops: the idle and error
-        // blocks are both unmounted, the proving deadline above is the only exit if this is skipped, and their proof was
+        // blocks are both unmounted, and their proof was
         // never submitted, so they gain no standing either. getUser() is a
         // network round trip that returns null on a transient failure or an
         // expired session -- a realistic state mid-onboarding. Throw into the
@@ -187,7 +189,9 @@ export default function OnboardingZKProof() {
         // wraps its own write in try/finally for exactly this reason.
         if (!user) throw new Error("You're signed out — sign in and try again.");
 
-        const { data: { session } } = await supabase.auth.getSession();
+        const { data: { session } } = await withDeadline(
+          supabase.auth.getSession(), VERIFY_TIMEOUT_MS, "Verification took too long. Try again.",
+        );
         const ctl = new AbortController();
         const stopVerifyDeadline = armDeadline(VERIFY_TIMEOUT_MS, () => ctl.abort());
         let res: Response;
