@@ -1,4 +1,5 @@
 import { supabase, CivicItem } from "./supabase";
+import { impactEmoji } from "./impactEmoji";
 
 // One server call for the council record. town_feed (web migration 101) resolves
 // the resident's neighborhood and election district, applies the bands, and
@@ -22,11 +23,6 @@ export const EMPTY_COUNTS: FeedCounts = {
   n_past_due: 0, n_new: 0, n_following: 0, n_filtered: 0,
 };
 
-const IMPACT_EMOJI: Record<string, string> = {
-  housing: "🏘️", traffic: "🚗", schools: "🏫", taxes: "💰",
-  environment: "🌳", safety: "🚨", other: "📋",
-};
-
 function outcomeLabel(signal?: string | null): string {
   switch (String(signal || "").toLowerCase()) {
     case "approved": return "✅ Approved";
@@ -47,7 +43,7 @@ function outcomeLabel(signal?: string | null): string {
 // town. first_seen is carried separately so a card can say both — "First
 // appeared Aug 22 · heard January 7" — instead of picking one and lying.
 export function cardToCivicItem(card: any): CivicItem {
-  const emoji = IMPACT_EMOJI[String(card.impact_type || "").toLowerCase()] ?? "📋";
+  const emoji = impactEmoji(card.impact_type);
   return {
     source: "civic_engine",
     external_id: `cc_${card.id}`,
