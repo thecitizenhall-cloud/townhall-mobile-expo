@@ -8,6 +8,8 @@ import { supabase } from "../../lib/supabase";
 import { attestationStatement, recordAttestation } from "../../lib/attestation";
 import { useTheme, useStyles, type Palette } from "../../lib/themeContext";
 import { useWebTheme } from "../../lib/useWebTheme";
+import { armDeadline, withDeadline } from "../../lib/deadline";
+import { createProvingGuard } from "../../lib/provingGuard";
 
 // The ZK proof is generated in a WebView using the same snarkjs + WASM artifacts
 // that the web app uses. This avoids shipping a React Native snarkjs port while
@@ -21,6 +23,32 @@ const SUPABASE_URL = process.env.EXPO_PUBLIC_SUPABASE_URL ?? "";
 const SITE_ORIGIN = SITE_URL.replace(/^(https?:\/\/[^/]+).*$/, "$1");
 // How long the prover page gets to post "ready" before we stop waiting.
 const READY_TIMEOUT_MS = 20000;
+// How long proving may go QUIET before the screen gives up and offers a retry.
+// An inactivity deadline, not a total one: the prover page fetches snarkjs, the
+// wasm and the zkey (about 8 MB) at the moment proving starts and the WebView
+// cache is off, so on a slow link a fixed total deadline restarted the download
+// from zero on every retry and could never finish. Every message from the page
+// re-arms it, including the "progress" beacon injected below.
+const PROVING_TIMEOUT_MS = 120000;
+// How long the server verification call may take once the proof is in hand.
+const VERIFY_TIMEOUT_MS = 60000;
+// Best-effort activity signal that needs no web change: the page itself posts
+// only ready / proof_generated / proof_error, so this reports each finished
+// network resource (snarkjs, wasm, zkey) as { type: "progress" }. If it never
+// fires the deadline degrades to a plain 120 s of silence, as before.
+const PROGRESS_BEACON = `
+  (function () {
+    try {
+      var post = function () {
+        window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({ type: "progress" }));
+      };
+      if (window.PerformanceObserver) {
+        new PerformanceObserver(post).observe({ type: "resource", buffered: false });
+      }
+    } catch (e) {}
+  })();
+  true;
+`;
 
 // CQ-MOB-3: first-five-minutes auto-follow, mirrors web's
 // VerifyResidencyModal.jsx seedWatchers() — /api/seed-watchers keys
@@ -57,6 +85,7 @@ export default function OnboardingZKProof() {
   const [attested, setAttested] = useState(false);
   const [webReady, setWebReady] = useState(false); // WebView has posted "ready"
   const [attempt, setAttempt] = useState(0);        // bumped to remount the WebView
+  const [stopped, setStopped] = useState(false);    // WebView unmounted after a failure/timeout
 
   // The prover page never loading used to be a terminal state: only onMessage
   // was wired, so offline, a 5xx from /zk-prover or a dead render process all
@@ -64,6 +93,9 @@ export default function OnboardingZKProof() {
   // Every one of those now lands in the error block, which has a retry and
   // the "Read without verifying" exit.
   function loadFailed(why: string) {
+    // Unmount the page too: a prover that is still running after we gave up
+    // keeps burning CPU and data, and its late answer must not land (#97).
+    setStopped(true);
     setWebReady(false);
     setStatus(prev => (prev === "done" ? prev : "error"));
     setStatusMsg(prev => (prev === "Residency verified!" ? prev : why));
@@ -72,13 +104,35 @@ export default function OnboardingZKProof() {
   // A load that neither fails nor posts "ready" (a stalled connection) fires
   // none of the WebView's error callbacks, so it gets a deadline too.
   useEffect(() => {
-    if (webReady) return;
+    if (webReady || stopped) return;
     const t = setTimeout(
       () => loadFailed("Couldn't load the residency prover. Check your connection and try again."),
       READY_TIMEOUT_MS,
     );
     return () => clearTimeout(t);
-  }, [webReady, attempt]);
+  }, [webReady, attempt, stopped]);
+
+  // Proving had no deadline: once the button was pressed the ready deadline
+  // above was already cleared, so a prover that never reported back left the
+  // spinner up forever with no retry or exit on screen (#97). It is now an
+  // inactivity deadline owned by the guard: expiry lands in the error block,
+  // unmounts the WebView, and the guard drops anything that page still sends.
+  const onExpireRef = useRef<() => void>(() => {});
+  onExpireRef.current = () => loadFailed("Proving stopped responding. Check your connection and try again.");
+  const guardRef = useRef<ReturnType<typeof createProvingGuard> | undefined>(undefined);
+  if (!guardRef.current) {
+    guardRef.current = createProvingGuard(PROVING_TIMEOUT_MS, () => onExpireRef.current());
+  }
+  const guard = guardRef.current;
+
+  // The WebView for this attempt is the only one whose messages count.
+  useEffect(() => { guard.open(attempt); }, [attempt]);
+
+  useEffect(() => {
+    if (status !== "proving") return;
+    guard.arm();
+    return () => guard.disarm();
+  }, [status, attempt]);
 
   // Set params before page JS runs so they're available when the page posts "ready".
   // The page itself posts { type: "ready" } after its event listener is wired —
@@ -102,8 +156,14 @@ export default function OnboardingZKProof() {
   `;
 
   async function handleMessage(event: { nativeEvent: { data: string } }) {
+    // Drop anything from a WebView that is no longer the live one (timed out,
+    // replaced by "Try again"); any message from the live one is activity.
+    if (!guard.accepts(attempt)) return;
+    guard.touch(attempt);
     try {
       const msg = JSON.parse(event.nativeEvent.data);
+
+      if (msg.type === "progress") return;
 
       if (msg.type === "ready") {
         // Do NOT start proving here — that would bypass the sworn attestation.
@@ -114,11 +174,14 @@ export default function OnboardingZKProof() {
       }
 
       if (msg.type === "proof_generated") {
+        guard.disarm(); // the auth calls and the verify request below each have their own deadline
         setStatusMsg("Verifying proof on server…");
-        const { data: { user } } = await supabase.auth.getUser();
+        const { data: { user } } = await withDeadline(
+          supabase.auth.getUser(), VERIFY_TIMEOUT_MS, "Verification took too long. Try again.",
+        );
         // Not a bare return. status is already "proving", so returning here
         // leaves the resident on a spinner that never stops: the idle and error
-        // blocks are both unmounted, there is no timeout, and their proof was
+        // blocks are both unmounted, and their proof was
         // never submitted, so they gain no standing either. getUser() is a
         // network round trip that returns null on a transient failure or an
         // expired session -- a realistic state mid-onboarding. Throw into the
@@ -126,8 +189,15 @@ export default function OnboardingZKProof() {
         // wraps its own write in try/finally for exactly this reason.
         if (!user) throw new Error("You're signed out — sign in and try again.");
 
-        const { data: { session } } = await supabase.auth.getSession();
-        const res = await fetch(`${SUPABASE_URL}/functions/v1/zk-verify`, {
+        const { data: { session } } = await withDeadline(
+          supabase.auth.getSession(), VERIFY_TIMEOUT_MS, "Verification took too long. Try again.",
+        );
+        const ctl = new AbortController();
+        const stopVerifyDeadline = armDeadline(VERIFY_TIMEOUT_MS, () => ctl.abort());
+        let res: Response;
+        try {
+          res = await fetch(`${SUPABASE_URL}/functions/v1/zk-verify`, {
+          signal: ctl.signal,
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -138,7 +208,12 @@ export default function OnboardingZKProof() {
             publicSignals: msg.publicSignals,
             neighborhoodId: params.neighborhoodId,
           }),
-        });
+          });
+        } catch (e: any) {
+          throw new Error(e?.name === "AbortError" ? "Verification took too long. Try again." : (e?.message || "Verification failed"));
+        } finally {
+          stopVerifyDeadline();
+        }
 
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
@@ -164,6 +239,7 @@ export default function OnboardingZKProof() {
         throw new Error(msg.error || "ZK proof generation failed");
       }
     } catch (e: any) {
+      if (!guard.accepts(attempt)) return; // superseded while we were awaiting
       setStatus("error");
       setStatusMsg(e.message || "Something went wrong");
     }
@@ -188,7 +264,7 @@ export default function OnboardingZKProof() {
       </View>
 
       {/* WebView loads the site's ZK proof page which handles snarkjs + WASM */}
-      <WebView
+      {!stopped && <WebView
         key={attempt}
         ref={webRef}
         source={{ uri: `${SITE_URL}/zk-prover?native=1` }}
@@ -198,13 +274,13 @@ export default function OnboardingZKProof() {
         onRenderProcessGone={() => loadFailed("The residency prover stopped unexpectedly. Try again.")}
         onContentProcessDidTerminate={() => loadFailed("The residency prover stopped unexpectedly. Try again.")}
         style={{ height: 1, width: 1, opacity: 0 }}
-        injectedJavaScriptBeforeContentLoaded={webTheme + injectedJS}
+        injectedJavaScriptBeforeContentLoaded={webTheme + injectedJS + PROGRESS_BEACON}
         injectedJavaScript={webTheme}
         onMessage={handleMessage}
         javaScriptEnabled
         domStorageEnabled
         cacheEnabled={false}
-      />
+      />}
 
       {status === "idle" && (
         <>
@@ -238,7 +314,7 @@ export default function OnboardingZKProof() {
             setStatusMsg("Waiting to start…");
             // Nothing to retry against if the page never came up (or died):
             // remount the WebView, which also restarts the ready deadline.
-            if (!webReady) setAttempt(a => a + 1);
+            if (!webReady) { setStopped(false); setAttempt(a => a + 1); }
           }}>
             <Text style={s.btnText}>Try again</Text>
           </TouchableOpacity>
